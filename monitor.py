@@ -9,19 +9,27 @@ import glob
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 import urllib.parse
+import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+IS_WINDOWS = os.name == "nt"
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude"
 CODEX_DIR = HOME / ".codex"
 GROK_DIR = HOME / ".grok"
-UID = os.getuid()
-CLK_TCK = os.sysconf("SC_CLK_TCK")
-PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+ANTIGRAVITY_DIR = HOME / ".gemini" / "antigravity"
+ANTIGRAVITY_CONTEXT_WINDOW = 512_000
+ANTIGRAVITY_MAX_AGE = 86400
+ANTIGRAVITY_MAX_SESSIONS = 12
+UID = os.getuid() if hasattr(os, "getuid") else 0
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 TAIL_BYTES = 4 * 1024 * 1024
 
 # 트랜스크립트에 윈도우 크기가 기록되지 않는 경우의 기본값
@@ -31,6 +39,8 @@ SUB_STALE = 1800      # 끝 표시 없이 이만큼 기록이 멈춘 서브에�
 
 
 def boot_time():
+    if IS_WINDOWS:
+        return 0
     for line in open("/proc/stat"):
         if line.startswith("btime"):
             return int(line.split()[1])
@@ -66,7 +76,7 @@ def cached(path, parser):
 
 def read_json(path):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return None
@@ -254,6 +264,8 @@ def descendants_cpu(pid, children):
 
 
 def scan():
+    if IS_WINDOWS:
+        return [], {}
     procs = {}
     for d in os.listdir("/proc"):
         if d.isdigit():
@@ -826,6 +838,229 @@ def enrich_grok(p, info):
         info["cost_usd"] = ticks / 1e10
 
 
+# ---------------------------------------------------------------- Antigravity
+
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|minimal)$")
+_AG_TITLE_CACHE = Path(__file__).resolve().parent / ".ag_titles.json"
+
+
+def _extract_user_request(text):
+    if not text:
+        return None
+    m = _USER_REQ_RE.search(str(text))
+    raw = m.group(1) if m else str(text)
+    return short(raw, 300) or None
+
+
+def antigravity_api_sessions():
+    """실행 중인 Antigravity LS API에서 메인 대화 제목·실행 상태를 조회한다."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if addr and token:
+        try:
+            body = json.dumps({"pageSize": 50, "includeArchived": False}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/ListConversations",
+                data=body,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": token,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            live = {}
+            title_cache = {}
+            for c in data.get("conversations") or []:
+                cid = c.get("id")
+                if not cid:
+                    continue
+                ann = c.get("annotations") or {}
+                st = c.get("state") or {}
+                meta = c.get("metadata") or {}
+                title = (ann.get("title") or st.get("summary") or "").strip() or None
+                live[cid] = {
+                    "title": title,
+                    "summary": st.get("summary"),
+                    "run_state": st.get("runState"),
+                    "parent_id": meta.get("parentConversationId") or "",
+                }
+                if title:
+                    title_cache[cid] = title
+            if title_cache:
+                try:
+                    _AG_TITLE_CACHE.write_text(
+                        json.dumps(title_cache, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
+            return live, True
+        except Exception:
+            pass
+    cached_titles = read_json(_AG_TITLE_CACHE)
+    if isinstance(cached_titles, dict):
+        return {k: {"title": v, "parent_id": ""} for k, v in cached_titles.items() if isinstance(v, str)}, False
+    return {}, False
+
+
+def parse_antigravity_transcript(path):
+    title = started = None
+    has_user_request = False
+    with open(path, "rb") as f:
+        for raw in f:
+            if not raw.strip():
+                continue
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            if d.get("type") == "USER_INPUT":
+                raw_content = str(d.get("content") or "")
+                has_user_request = "<USER_REQUEST>" in raw_content
+                title = _extract_user_request(raw_content)
+                started = iso_to_epoch(d.get("created_at"))
+                break
+
+    last_prompt = task = model = effort = ctx_used = ctx_window = None
+    last_ts = last_step_type = None
+    last_has_tools = last_has_content = False
+    acts = []
+
+    for d in tail_lines(path):
+        t = d.get("type")
+        ts = iso_to_epoch(d.get("created_at"))
+        if ts is not None:
+            last_ts = ts
+        if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
+            last_step_type = t
+        if t == "USER_INPUT":
+            req = _extract_user_request(d.get("content"))
+            if req:
+                last_prompt = req
+                task = req
+            last_has_tools = False
+            last_has_content = False
+        elif t == "PLANNER_RESPONSE":
+            m_name = d.get("model")
+            if m_name:
+                em = _EFFORT_SUFFIX_RE.search(m_name)
+                if em:
+                    effort = em.group(1)
+                    model = m_name[: em.start()]
+                else:
+                    model = m_name
+            inp_tok = d.get("input_tokens")
+            cache_tok = d.get("cache_read_tokens")
+            if inp_tok is not None or cache_tok is not None:
+                ctx_used = (inp_tok or 0) + (cache_tok or 0)
+                ctx_window = ANTIGRAVITY_CONTEXT_WINDOW
+            tools = d.get("tool_calls") or []
+            for tc in tools:
+                if isinstance(tc, dict):
+                    push(acts, ts, "tool", tool_summary(tc.get("name") or "tool", tc.get("args")))
+            content = d.get("content")
+            has_content = isinstance(content, str) and bool(content.strip())
+            if has_content:
+                push(acts, ts, "say", short(content))
+            last_has_tools = bool(tools)
+            last_has_content = has_content
+
+    return {
+        "title": title,
+        "has_user_request": has_user_request,
+        "task": task,
+        "last_prompt": last_prompt,
+        "started": started,
+        "last_ts": last_ts,
+        "model": model,
+        "effort": effort,
+        "ctx_used": ctx_used,
+        "ctx_window": ctx_window,
+        "activity": acts,
+        "last_step_type": last_step_type,
+        "last_has_tools": last_has_tools,
+        "last_has_content": last_has_content,
+    }
+
+
+def collect_antigravity(now):
+    brain = ANTIGRAVITY_DIR / "brain"
+    if not brain.exists():
+        return []
+    api_map, has_live_api = antigravity_api_sessions()
+    items = []
+    cutoff = now - ANTIGRAVITY_MAX_AGE
+    for f in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            continue
+        cid = f.parents[2].name
+        if has_live_api:
+            entry = api_map.get(cid)
+            if not entry or entry.get("parent_id"):
+                continue
+        elif mt < cutoff:
+            continue
+        items.append((mt, f))
+    items.sort(key=lambda x: x[0], reverse=True)
+    rows = []
+    for mt, f in items[:ANTIGRAVITY_MAX_SESSIONS]:
+        conv_id = f.parents[2].name
+        r = cached(f, parse_antigravity_transcript)
+        if not r or "error" in r:
+            continue
+        entry = api_map.get(conv_id) or {}
+        if not has_live_api and not r.get("has_user_request"):
+            continue
+        title = entry.get("title") or r.get("title")
+        task = r.get("task") or title
+        started = r.get("started") or mt
+        last_ts = r.get("last_ts") or mt
+        if has_live_api:
+            status = "busy" if entry.get("run_state") == "RUN_STATE_RUNNING" else "idle"
+        else:
+            age = now - mt
+            waiting_step = (
+                r.get("last_step_type") == "USER_INPUT"
+                or (r.get("last_step_type") == "PLANNER_RESPONSE" and r.get("last_has_tools") and not r.get("last_has_content"))
+            )
+            status = "busy" if (age <= 15 or (waiting_step and age <= 120)) else "idle"
+        rows.append({
+            "kind": "antigravity",
+            "pid": zlib.crc32(conv_id.encode("utf-8")) & 0x7FFFFFFF,
+            "session_id": conv_id,
+            "name": short(title, 40) or conv_id[:8],
+            "title": title,
+            "task": task,
+            "last_prompt": r.get("last_prompt"),
+            "started": started,
+            "elapsed": max(0.0, now - started),
+            "cwd": str(ANTIGRAVITY_DIR),
+            "tty": None,
+            "rss": 0,
+            "cpu": 0.0,
+            "proc_state": "S",
+            "status": status,
+            "status_since": last_ts,
+            "last_activity": last_ts,
+            "mode": "interactive",
+            "model": r.get("model"),
+            "effort": r.get("effort"),
+            "ctx_used": r.get("ctx_used"),
+            "ctx_window": r.get("ctx_window"),
+            "activity": r.get("activity") or [],
+            "cmd": f"antigravity ({conv_id[:8]})",
+            "children": 0,
+            "subagents": [],
+        })
+    return rows
+
+
 # ---------------------------------------------------------------- 수집
 
 def tidy_subagents(subs, now):
@@ -880,9 +1115,10 @@ def collect():
             info["status"] = "stopped"
         info["subagents"] = tidy_subagents(info.get("subagents"), now)
         rows.append(info)
+    rows.extend(collect_antigravity(now))
     order = {"busy": 0, "unknown": 1, "idle": 2, "stopped": 3}
     rows.sort(key=lambda r: (order.get(r["status"], 1), r["kind"], -r["started"]))
-    return {"now": now, "host": os.uname().nodename, "sessions": scrub(rows)}
+    return {"now": now, "host": socket.gethostname(), "sessions": scrub(rows)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -926,6 +1162,9 @@ SERVICE = "agent-office"
 
 def install_service(args):
     """현재 스크립트 위치와 인터프리터로 systemd 사용자 유닛을 만들고 켠다."""
+    if IS_WINDOWS:
+        print("Windows에서는 systemd 자동 등록을 지원하지 않습니다. `python monitor.py`로 실행하세요.")
+        return
     import shlex
     import sys
     cmd = [sys.executable, str(Path(__file__).resolve()), "--port", str(args.port)]
