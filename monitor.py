@@ -926,7 +926,7 @@ def parse_antigravity_transcript(path):
                 break
 
     last_prompt = task = model = effort = ctx_used = ctx_window = None
-    last_ts = last_step_type = None
+    last_ts = last_step_type = turn_started = None
     last_has_tools = last_has_content = False
     acts = []
 
@@ -938,6 +938,8 @@ def parse_antigravity_transcript(path):
         if t in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC"):
             last_step_type = t
         if t == "USER_INPUT":
+            if ts is not None:
+                turn_started = ts
             req = _extract_user_request(d.get("content"))
             if req:
                 last_prompt = req
@@ -976,6 +978,7 @@ def parse_antigravity_transcript(path):
         "last_prompt": last_prompt,
         "started": started,
         "last_ts": last_ts,
+        "turn_started": turn_started,
         "model": model,
         "effort": effort,
         "ctx_used": ctx_used,
@@ -1026,10 +1029,11 @@ def collect_antigravity(now):
         else:
             age = now - mt
             waiting_step = (
-                r.get("last_step_type") == "USER_INPUT"
-                or (r.get("last_step_type") == "PLANNER_RESPONSE" and r.get("last_has_tools") and not r.get("last_has_content"))
+                r.get("last_step_type") in ("USER_INPUT", "GENERIC")
+                or (r.get("last_step_type") == "PLANNER_RESPONSE" and r.get("last_has_tools"))
             )
-            status = "busy" if (age <= 15 or (waiting_step and age <= 120)) else "idle"
+            status = "busy" if (waiting_step and age <= 120) else "idle"
+        status_since = (r.get("turn_started") or last_ts) if status == "busy" else last_ts
         rows.append({
             "kind": "antigravity",
             "pid": zlib.crc32(conv_id.encode("utf-8")) & 0x7FFFFFFF,
@@ -1046,7 +1050,7 @@ def collect_antigravity(now):
             "cpu": 0.0,
             "proc_state": "S",
             "status": status,
-            "status_since": last_ts,
+            "status_since": status_since,
             "last_activity": last_ts,
             "mode": "interactive",
             "model": r.get("model"),
