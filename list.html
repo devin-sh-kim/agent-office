@@ -8,7 +8,7 @@
   :root {
     --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e8ee; --dim: #8a91a3;
     --busy: #3ecf8e; --idle: #6b7385; --warn: #f5a524; --bad: #f05252;
-    --claude: #d97757; --codex: #7aa2f7; --grok: #c0caf5;
+    --claude: #d97757; --codex: #7aa2f7; --grok: #c0caf5; --antigravity: #4285f4;
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
@@ -30,7 +30,7 @@
   .top { display: flex; align-items: center; gap: 8px; }
   .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
           padding: 2px 6px; border-radius: 4px; background: #222733; }
-  .kind.claude { color: var(--claude); } .kind.codex { color: var(--codex); } .kind.grok { color: var(--grok); }
+  .kind.claude { color: var(--claude); } .kind.codex { color: var(--codex); } .kind.grok { color: var(--grok); } .kind.antigravity { color: var(--antigravity); }
   .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .status { font-size: 12px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); }
@@ -177,7 +177,7 @@ function render() {
   const busy = sessions.filter(r => r.status === "busy").length;
   $("#summary").innerHTML = `<span>전체 <b>${sessions.length}</b></span><span>작업중 <b>${busy}</b></span>
     <span>서브에이전트 <b>${sessions.reduce((a, r) => a + subBusy(r), 0)}</b></span>
-    <span>claude <b>${cnt("claude")}</b></span><span>codex <b>${cnt("codex")}</b></span><span>grok <b>${cnt("grok")}</b></span>`;
+    <span>claude <b>${cnt("claude")}</b></span><span>codex <b>${cnt("codex")}</b></span><span>grok <b>${cnt("grok")}</b></span><span>antigravity <b>${cnt("antigravity")}</b></span>`;
   $("#list").innerHTML = rows.length ? rows.map(r => card(r, now)).join("") : `<div class="empty">표시할 세션 없음</div>`;
 }
 
